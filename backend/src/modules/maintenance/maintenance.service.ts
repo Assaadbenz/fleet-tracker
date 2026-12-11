@@ -1,10 +1,25 @@
 import { BadRequestException, Injectable, Logger, NotFoundException } from '@nestjs/common';
-import { VehicleStatus, WorkOrderStatus } from '@prisma/client';
+import { Prisma, VehicleStatus, WorkOrderStatus } from '@prisma/client';
+import { toCsv } from '../../common/csv';
 import { PrismaService } from '../../prisma/prisma.service';
+import { MaintenanceAlertPayload } from '../notifications/interfaces/notification-payload.interface';
 import { NotificationsService } from '../notifications/notifications.service';
 import { CreateMaintenanceScheduleDto } from './dto/create-maintenance-schedule.dto';
+import { CreateWorkOrderDto } from './dto/create-work-order.dto';
 import { SubmitMileageLogDto } from './dto/submit-mileage-log.dto';
+import { UpdateMaintenanceScheduleDto } from './dto/update-maintenance-schedule.dto';
 import { UpdateWorkOrderDto } from './dto/update-work-order.dto';
+import { OPEN_WORK_ORDER_STATUSES, syncVehicleStatus } from '../vehicle/vehicle-status.util';
+import { compareByUrgency, computeScheduleStatus, nextDueAfterService } from './maintenance-status';
+
+type Tx = Prisma.TransactionClient;
+
+const OPEN_STATUSES = OPEN_WORK_ORDER_STATUSES;
+
+const WORK_ORDER_INCLUDE = {
+  vehicle: { select: { id: true, plateNumber: true, make: true, model: true } },
+  schedule: { select: { id: true, serviceName: true } },
+} satisfies Prisma.WorkOrderInclude;
 
 @Injectable()
 export class MaintenanceService {
@@ -15,443 +30,432 @@ export class MaintenanceService {
     private readonly notificationsService: NotificationsService,
   ) {}
 
+  // ---------------------------------------------------------------------------
+  // Mileage
+  // ---------------------------------------------------------------------------
+
   /**
-   * Submits a new mileage log, updates current mileage, and recalculates maintenance schedules.
-   * If any schedule is due, automatically sets vehicle to MAINTENANCE and creates a PENDING WorkOrder.
+   * Records an odometer reading, moves the vehicle's mileage forward and opens
+   * a work order for every schedule that has become due.
    */
   async submitMileageLog(tenantId: string, userId: string, dto: SubmitMileageLogDto) {
-    // Ensure vehicle exists and belongs strictly to the tenant
-    const vehicle = await this.prisma.vehicle.findFirst({
-      where: {
-        id: dto.vehicleId,
-        tenantId,
-      },
-    });
-
-    if (!vehicle) {
-      throw new NotFoundException(`Vehicle with ID ${dto.vehicleId} not found in tenant organization`);
-    }
-
-    if (dto.mileage < vehicle.currentMileage) {
-      throw new BadRequestException(
-        `Submitted mileage (${dto.mileage} km) cannot be less than vehicle's current recorded mileage (${vehicle.currentMileage} km)`,
-      );
-    }
-
     const recordedAt = dto.recordedAt ?? new Date();
 
-    return this.prisma.$transaction(async (tx) => {
-      // 1. Record Mileage Log
+    const result = await this.prisma.$transaction(async (tx) => {
+      const vehicle = await this.findVehicleOrThrow(tx, tenantId, dto.vehicleId);
+
+      if (dto.mileage < vehicle.currentMileage) {
+        throw new BadRequestException(
+          `Le kilométrage saisi (${dto.mileage} km) est inférieur au dernier relevé (${vehicle.currentMileage} km)`,
+        );
+      }
+
       const mileageLog = await tx.mileageLog.create({
-        data: {
-          vehicleId: vehicle.id,
-          recordedByUserId: userId,
-          mileage: dto.mileage,
-          recordedAt,
-          tenantId,
-        },
+        data: { vehicleId: vehicle.id, recordedByUserId: userId, mileage: dto.mileage, recordedAt, tenantId },
       });
 
-      // 2. Update Vehicle Current Mileage
-      const updatedVehicle = await tx.vehicle.update({
-        where: { id: vehicle.id },
-        data: { currentMileage: dto.mileage },
-      });
+      await tx.vehicle.update({ where: { id: vehicle.id }, data: { currentMileage: dto.mileage } });
 
-      // 3. Recalculate all maintenance schedules for this vehicle
-      const schedules = await tx.maintenanceSchedule.findMany({
-        where: {
-          vehicleId: vehicle.id,
-          tenantId,
-        },
-      });
+      const { workOrders, alerts } = await this.openWorkOrdersForDueSchedules(tx, tenantId, vehicle.id);
+      const updatedVehicle = await this.syncVehicleStatus(tx, tenantId, vehicle.id);
 
-      const triggeredWorkOrders = [];
-
-      for (const schedule of schedules) {
-        // Recalculate nextDueMileage
-        let nextDueMileage = schedule.nextDueMileage;
-        if (schedule.intervalKm) {
-          if (schedule.lastServiceMileage !== null && schedule.lastServiceMileage !== undefined) {
-            nextDueMileage = schedule.lastServiceMileage + schedule.intervalKm;
-          } else if (!nextDueMileage) {
-            nextDueMileage = vehicle.currentMileage + schedule.intervalKm;
-          }
-        }
-
-        // Recalculate nextDueDate
-        let nextDueDate = schedule.nextDueDate;
-        if (schedule.intervalMonths) {
-          const baseDate = schedule.lastServiceDate ?? schedule.createdAt;
-          const calculatedDate = new Date(baseDate);
-          calculatedDate.setMonth(calculatedDate.getMonth() + schedule.intervalMonths);
-          nextDueDate = calculatedDate;
-        }
-
-        // Update schedule with newly calculated thresholds
-        await tx.maintenanceSchedule.update({
-          where: { id: schedule.id },
-          data: {
-            nextDueMileage,
-            nextDueDate,
-          },
-        });
-
-        // Check if schedule is now due
-        const isMileageDue = nextDueMileage !== null && dto.mileage >= nextDueMileage;
-        const isDateDue = nextDueDate !== null && nextDueDate <= new Date();
-
-        if (isMileageDue || isDateDue) {
-          // Check if an open WorkOrder already exists for this vehicle & service
-          const existingOpenOrder = await tx.workOrder.findFirst({
-            where: {
-              tenantId,
-              vehicleId: vehicle.id,
-              title: { contains: schedule.serviceName },
-              status: { in: [WorkOrderStatus.PENDING, WorkOrderStatus.IN_PROGRESS] },
-            },
-          });
-
-          if (!existingOpenOrder) {
-            // Transition vehicle status to MAINTENANCE
-            await tx.vehicle.update({
-              where: { id: vehicle.id },
-              data: { status: VehicleStatus.MAINTENANCE },
-            });
-
-            // Create PENDING WorkOrder
-            const workOrder = await tx.workOrder.create({
-              data: {
-                tenantId,
-                vehicleId: vehicle.id,
-                title: `Scheduled Maintenance: ${schedule.serviceName}`,
-                description:
-                  `Automated trigger from mileage log update. ` +
-                  `Recorded Mileage: ${dto.mileage} km. ` +
-                  `Due Threshold: ${nextDueMileage ?? 'N/A'} km / ${nextDueDate ? nextDueDate.toISOString() : 'N/A'}.`,
-                status: WorkOrderStatus.PENDING,
-                cost: 0,
-              },
-            });
-
-            triggeredWorkOrders.push(workOrder);
-
-            // Dispatch notification
-            await this.notificationsService.sendMaintenanceAlert({
-              tenantId,
-              vehicleId: vehicle.id,
-              plateNumber: vehicle.plateNumber,
-              serviceName: schedule.serviceName,
-              triggerReason: isMileageDue ? 'MILEAGE_EXCEEDED' : 'DATE_OVERDUE',
-              currentMileage: dto.mileage,
-              dueMileage: nextDueMileage,
-              dueDate: nextDueDate,
-              workOrderId: workOrder.id,
-            });
-          }
-        }
-      }
-
-      await this.notificationsService.sendMileageLoggedNotification({
-        tenantId,
-        vehicleId: vehicle.id,
-        plateNumber: vehicle.plateNumber,
-        newMileage: dto.mileage,
-        recordedByUserId: userId,
-        recordedAt,
-      });
-
-      return {
-        mileageLog,
-        vehicle: updatedVehicle,
-        schedulesUpdated: schedules.length,
-        triggeredWorkOrders,
-      };
-    });
-  }
-
-  /**
-   * Creates a maintenance schedule for a vehicle with automatic calculation of initial due metrics.
-   */
-  async createSchedule(tenantId: string, dto: CreateMaintenanceScheduleDto) {
-    const vehicle = await this.prisma.vehicle.findFirst({
-      where: {
-        id: dto.vehicleId,
-        tenantId,
-      },
+      return { mileageLog, vehicle: updatedVehicle, triggeredWorkOrders: workOrders, alerts };
     });
 
-    if (!vehicle) {
-      throw new NotFoundException(`Vehicle ${dto.vehicleId} not found in tenant organization`);
-    }
-
-    const lastServiceMileage = dto.lastServiceMileage ?? vehicle.currentMileage;
-    const lastServiceDate = dto.lastServiceDate ?? new Date();
-
-    let nextDueMileage: number | null = null;
-    if (dto.intervalKm) {
-      nextDueMileage = lastServiceMileage + dto.intervalKm;
-    }
-
-    let nextDueDate: Date | null = null;
-    if (dto.intervalMonths) {
-      const calculated = new Date(lastServiceDate);
-      calculated.setMonth(calculated.getMonth() + dto.intervalMonths);
-      nextDueDate = calculated;
-    }
-
-    return this.prisma.maintenanceSchedule.create({
-      data: {
-        tenantId,
-        vehicleId: dto.vehicleId,
-        serviceName: dto.serviceName,
-        intervalKm: dto.intervalKm,
-        intervalMonths: dto.intervalMonths,
-        lastServiceMileage,
-        lastServiceDate,
-        nextDueMileage,
-        nextDueDate,
-      },
-    });
-  }
-
-  /**
-   * BullMQ worker daily task:
-   * Scans all MaintenanceSchedule records across all tenants where:
-   * nextDueMileage <= vehicle.currentMileage OR nextDueDate <= now()
-   * Automatically transitions vehicle status to MAINTENANCE and creates a PENDING WorkOrder.
-   */
-  async scanDueMaintenanceSchedules(): Promise<{ processed: number; workOrdersCreated: number }> {
-    const now = new Date();
-    this.logger.log(`[BullMQ Worker] Starting daily maintenance scan at ${now.toISOString()}...`);
-
-    // Fetch schedules with their associated vehicle
-    const schedules = await this.prisma.maintenanceSchedule.findMany({
-      include: {
-        vehicle: true,
-      },
-    });
-
-    let processedCount = 0;
-    let createdCount = 0;
-
-    for (const schedule of schedules) {
-      processedCount++;
-      const vehicle = schedule.vehicle;
-
-      const isMileageDue =
-        schedule.nextDueMileage !== null && vehicle.currentMileage >= schedule.nextDueMileage;
-      const isDateDue = schedule.nextDueDate !== null && schedule.nextDueDate <= now;
-
-      if (isMileageDue || isDateDue) {
-        // Enforce tenant isolation when inspecting existing active work orders
-        const existingOrder = await this.prisma.workOrder.findFirst({
-          where: {
-            tenantId: schedule.tenantId,
-            vehicleId: schedule.vehicleId,
-            title: { contains: schedule.serviceName },
-            status: { in: [WorkOrderStatus.PENDING, WorkOrderStatus.IN_PROGRESS] },
-          },
-        });
-
-        if (!existingOrder) {
-          await this.prisma.$transaction(async (tx) => {
-            // Transition vehicle to MAINTENANCE
-            await tx.vehicle.update({
-              where: { id: vehicle.id },
-              data: { status: VehicleStatus.MAINTENANCE },
-            });
-
-            // Create PENDING WorkOrder
-            const workOrder = await tx.workOrder.create({
-              data: {
-                tenantId: schedule.tenantId,
-                vehicleId: vehicle.id,
-                title: `Scheduled Maintenance: ${schedule.serviceName}`,
-                description:
-                  `Daily cron scan triggered work order. ` +
-                  `Vehicle Current Mileage: ${vehicle.currentMileage} km (Due at: ${schedule.nextDueMileage ?? 'N/A'} km). ` +
-                  `Next Due Date: ${schedule.nextDueDate ? schedule.nextDueDate.toISOString() : 'N/A'}.`,
-                status: WorkOrderStatus.PENDING,
-                cost: 0,
-              },
-            });
-
-            createdCount++;
-
-            // Dispatch alert
-            await this.notificationsService.sendMaintenanceAlert({
-              tenantId: schedule.tenantId,
-              vehicleId: vehicle.id,
-              plateNumber: vehicle.plateNumber,
-              serviceName: schedule.serviceName,
-              triggerReason: isMileageDue ? 'MILEAGE_EXCEEDED' : 'DATE_OVERDUE',
-              currentMileage: vehicle.currentMileage,
-              dueMileage: schedule.nextDueMileage,
-              dueDate: schedule.nextDueDate,
-              workOrderId: workOrder.id,
-            });
-          });
-        }
-      }
-    }
-
-    this.logger.log(
-      `[BullMQ Worker] Daily maintenance scan finished: Scanned ${processedCount} schedules, generated ${createdCount} work orders.`,
-    );
-
-    return { processed: processedCount, workOrdersCreated: createdCount };
-  }
-
-  async getSchedulesByVehicle(tenantId: string, vehicleId: string) {
-    return this.prisma.maintenanceSchedule.findMany({
-      where: {
-        vehicleId,
-        tenantId,
-      },
-      orderBy: { createdAt: 'desc' },
-    });
+    // Side effects only after the transaction has committed.
+    await this.dispatchAlerts(result.alerts);
+    return {
+      mileageLog: result.mileageLog,
+      vehicle: result.vehicle,
+      triggeredWorkOrders: result.triggeredWorkOrders,
+    };
   }
 
   async getMileageLogsByVehicle(tenantId: string, vehicleId: string) {
     return this.prisma.mileageLog.findMany({
-      where: {
-        vehicleId,
-        tenantId,
-      },
-      include: {
-        recordedByUser: {
-          select: { id: true, email: true, role: true },
-        },
-      },
+      where: { vehicleId, tenantId },
       orderBy: { recordedAt: 'desc' },
+      take: 200,
     });
   }
 
-  async getWorkOrders(tenantId: string, status?: WorkOrderStatus) {
-    return this.prisma.workOrder.findMany({
-      where: {
-        tenantId,
-        ...(status ? { status } : {}),
-      },
-      include: {
-        vehicle: {
-          select: { id: true, vin: true, plateNumber: true, make: true, model: true },
+  // ---------------------------------------------------------------------------
+  // Schedules
+  // ---------------------------------------------------------------------------
+
+  async createSchedule(tenantId: string, dto: CreateMaintenanceScheduleDto) {
+    if (!dto.intervalKm && !dto.intervalMonths) {
+      throw new BadRequestException('Indiquez un intervalle en km, en mois, ou les deux');
+    }
+
+    const result = await this.prisma.$transaction(async (tx) => {
+      const vehicle = await this.findVehicleOrThrow(tx, tenantId, dto.vehicleId);
+
+      const lastServiceMileage = dto.lastServiceMileage ?? vehicle.currentMileage;
+      const lastServiceDate = dto.lastServiceDate ?? new Date();
+
+      const intervals = { intervalKm: dto.intervalKm ?? null, intervalMonths: dto.intervalMonths ?? null };
+      const schedule = await tx.maintenanceSchedule.create({
+        data: {
+          tenantId,
+          vehicleId: vehicle.id,
+          serviceName: dto.serviceName,
+          ...intervals,
+          lastServiceMileage,
+          lastServiceDate,
+          ...nextDueAfterService(intervals, lastServiceMileage, lastServiceDate),
         },
+      });
+
+      // A schedule entered with an old last-service date may already be due.
+      const { alerts } = await this.openWorkOrdersForDueSchedules(tx, tenantId, vehicle.id);
+      await this.syncVehicleStatus(tx, tenantId, vehicle.id);
+      return { schedule, alerts };
+    });
+
+    await this.dispatchAlerts(result.alerts);
+    return result.schedule;
+  }
+
+  async updateSchedule(tenantId: string, scheduleId: string, dto: UpdateMaintenanceScheduleDto) {
+    const result = await this.prisma.$transaction(async (tx) => {
+      const existing = await tx.maintenanceSchedule.findFirst({ where: { id: scheduleId, tenantId } });
+      if (!existing) {
+        throw new NotFoundException('Entretien introuvable');
+      }
+
+      const intervalKm = dto.intervalKm !== undefined ? dto.intervalKm : existing.intervalKm;
+      const intervalMonths = dto.intervalMonths !== undefined ? dto.intervalMonths : existing.intervalMonths;
+      if (!intervalKm && !intervalMonths) {
+        throw new BadRequestException('Indiquez un intervalle en km, en mois, ou les deux');
+      }
+
+      const lastServiceMileage = dto.lastServiceMileage ?? existing.lastServiceMileage ?? 0;
+      const lastServiceDate = dto.lastServiceDate ?? existing.lastServiceDate ?? existing.createdAt;
+
+      const schedule = await tx.maintenanceSchedule.update({
+        where: { id: existing.id },
+        data: {
+          serviceName: dto.serviceName ?? existing.serviceName,
+          intervalKm,
+          intervalMonths,
+          lastServiceMileage,
+          lastServiceDate,
+          ...nextDueAfterService({ intervalKm, intervalMonths }, lastServiceMileage, lastServiceDate),
+        },
+      });
+
+      const { alerts } = await this.openWorkOrdersForDueSchedules(tx, tenantId, existing.vehicleId);
+      await this.syncVehicleStatus(tx, tenantId, existing.vehicleId);
+      return { schedule, alerts };
+    });
+
+    await this.dispatchAlerts(result.alerts);
+    return result.schedule;
+  }
+
+  async deleteSchedule(tenantId: string, scheduleId: string) {
+    const existing = await this.prisma.maintenanceSchedule.findFirst({ where: { id: scheduleId, tenantId } });
+    if (!existing) {
+      throw new NotFoundException('Entretien introuvable');
+    }
+    // Linked work orders are kept; their scheduleId is set to null by the FK.
+    await this.prisma.maintenanceSchedule.delete({ where: { id: existing.id } });
+    return { deleted: true };
+  }
+
+  async getSchedulesByVehicle(tenantId: string, vehicleId: string) {
+    const vehicle = await this.findVehicleOrThrow(this.prisma, tenantId, vehicleId);
+    const schedules = await this.prisma.maintenanceSchedule.findMany({
+      where: { vehicleId, tenantId },
+      orderBy: { createdAt: 'asc' },
+    });
+    return schedules
+      .map((s) => ({ ...s, status: computeScheduleStatus(s, vehicle.currentMileage) }))
+      .sort((a, b) => compareByUrgency(a.status, b.status));
+  }
+
+  /** Every schedule in the fleet with its live status, most urgent first. */
+  async getUpcoming(tenantId: string) {
+    const schedules = await this.prisma.maintenanceSchedule.findMany({
+      where: { tenantId, vehicle: { status: { not: VehicleStatus.INACTIVE } } },
+      include: {
+        vehicle: { select: { id: true, plateNumber: true, make: true, model: true, currentMileage: true } },
+        workOrders: { where: { status: { in: OPEN_STATUSES } }, select: { id: true, status: true }, take: 1 },
       },
-      orderBy: { createdAt: 'desc' },
+    });
+
+    return schedules
+      .map(({ workOrders, ...s }) => ({
+        ...s,
+        openWorkOrder: workOrders[0] ?? null,
+        status: computeScheduleStatus(s, s.vehicle.currentMileage),
+      }))
+      .sort((a, b) => compareByUrgency(a.status, b.status));
+  }
+
+  // ---------------------------------------------------------------------------
+  // Work orders
+  // ---------------------------------------------------------------------------
+
+  async getWorkOrders(tenantId: string, status?: WorkOrderStatus, vehicleId?: string) {
+    return this.prisma.workOrder.findMany({
+      where: { tenantId, ...(status ? { status } : {}), ...(vehicleId ? { vehicleId } : {}) },
+      include: WORK_ORDER_INCLUDE,
+      orderBy: [{ createdAt: 'desc' }],
+      take: 500,
+    });
+  }
+
+  async createWorkOrder(tenantId: string, dto: CreateWorkOrderDto) {
+    return this.prisma.$transaction(async (tx) => {
+      const vehicle = await this.findVehicleOrThrow(tx, tenantId, dto.vehicleId);
+
+      if (dto.scheduleId) {
+        const schedule = await tx.maintenanceSchedule.findFirst({
+          where: { id: dto.scheduleId, tenantId, vehicleId: vehicle.id },
+        });
+        if (!schedule) {
+          throw new BadRequestException("Cet entretien n'appartient pas à ce véhicule");
+        }
+      }
+
+      const workOrder = await tx.workOrder.create({
+        data: {
+          tenantId,
+          vehicleId: vehicle.id,
+          scheduleId: dto.scheduleId ?? null,
+          title: dto.title,
+          description: dto.description?.trim() || null,
+          cost: dto.cost ?? 0,
+          status: WorkOrderStatus.PENDING,
+        },
+        include: WORK_ORDER_INCLUDE,
+      });
+
+      await this.syncVehicleStatus(tx, tenantId, vehicle.id);
+      return workOrder;
     });
   }
 
   async updateWorkOrder(tenantId: string, workOrderId: string, dto: UpdateWorkOrderDto) {
-    const existingOrder = await this.prisma.workOrder.findFirst({
-      where: {
-        id: workOrderId,
-        tenantId,
-      },
-      include: {
-        vehicle: true,
-      },
-    });
-
-    if (!existingOrder) {
-      throw new NotFoundException(`WorkOrder ${workOrderId} not found in tenant organization`);
-    }
-
     return this.prisma.$transaction(async (tx) => {
-      const updatedOrder = await tx.workOrder.update({
-        where: { id: workOrderId },
+      const existing = await tx.workOrder.findFirst({
+        where: { id: workOrderId, tenantId },
+        include: { vehicle: true },
+      });
+      if (!existing) {
+        throw new NotFoundException('Intervention introuvable');
+      }
+
+      const wasCompleted = existing.status === WorkOrderStatus.COMPLETED;
+      const isCompleting = dto.status === WorkOrderStatus.COMPLETED && !wasCompleted;
+      const isReopening = dto.status !== undefined && dto.status !== WorkOrderStatus.COMPLETED && wasCompleted;
+
+      let performedAt: Date | null | undefined = dto.performedAt;
+      if (isCompleting) performedAt = dto.performedAt ?? new Date();
+      if (isReopening) performedAt = null;
+
+      const updated = await tx.workOrder.update({
+        where: { id: existing.id },
         data: {
+          title: dto.title,
+          description: dto.description !== undefined ? dto.description.trim() || null : undefined,
           status: dto.status,
           cost: dto.cost,
-          performedAt: dto.performedAt,
+          performedAt,
         },
+        include: WORK_ORDER_INCLUDE,
       });
 
-      // If work order marked COMPLETED, advance maintenance schedules and check vehicle status
-      if (dto.status === WorkOrderStatus.COMPLETED) {
-        const completedDate = dto.performedAt ?? new Date();
-        const serviceMileage = existingOrder.vehicle.currentMileage;
-
-        // Find and advance any matching schedule for this vehicle
-        const matchingSchedules = await tx.maintenanceSchedule.findMany({
-          where: {
-            tenantId,
-            vehicleId: existingOrder.vehicleId,
-          },
-        });
-
-        for (const schedule of matchingSchedules) {
-          if (existingOrder.title.toLowerCase().includes(schedule.serviceName.toLowerCase())) {
-            let nextDueMileage = null;
-            if (schedule.intervalKm) {
-              nextDueMileage = serviceMileage + schedule.intervalKm;
-            }
-
-            let nextDueDate = null;
-            if (schedule.intervalMonths) {
-              const nextDate = new Date(completedDate);
-              nextDate.setMonth(nextDate.getMonth() + schedule.intervalMonths);
-              nextDueDate = nextDate;
-            }
-
-            await tx.maintenanceSchedule.update({
-              where: { id: schedule.id },
-              data: {
-                lastServiceMileage: serviceMileage,
-                lastServiceDate: completedDate,
-                nextDueMileage,
-                nextDueDate,
-              },
-            });
-          }
-        }
-
-        const remainingActive = await tx.workOrder.count({
-          where: {
-            tenantId,
-            vehicleId: existingOrder.vehicleId,
-            status: { in: [WorkOrderStatus.PENDING, WorkOrderStatus.IN_PROGRESS] },
-            id: { not: workOrderId },
-          },
-        });
-
-        // If no active work orders remain, restore vehicle status to ACTIVE
-        if (remainingActive === 0) {
-          await tx.vehicle.update({
-            where: { id: existingOrder.vehicleId },
-            data: { status: VehicleStatus.ACTIVE },
+      // Completing a scheduled job restarts that schedule from today's mileage.
+      if (isCompleting && existing.scheduleId) {
+        const schedule = await tx.maintenanceSchedule.findUnique({ where: { id: existing.scheduleId } });
+        if (schedule) {
+          const serviceDate = performedAt ?? new Date();
+          const mileage = existing.vehicle.currentMileage;
+          await tx.maintenanceSchedule.update({
+            where: { id: schedule.id },
+            data: {
+              lastServiceMileage: mileage,
+              lastServiceDate: serviceDate,
+              ...nextDueAfterService(schedule, mileage, serviceDate),
+            },
           });
         }
       }
 
-      return updatedOrder;
+      await this.syncVehicleStatus(tx, tenantId, existing.vehicleId);
+      return updated;
+    });
+  }
+
+  async deleteWorkOrder(tenantId: string, workOrderId: string) {
+    return this.prisma.$transaction(async (tx) => {
+      const existing = await tx.workOrder.findFirst({ where: { id: workOrderId, tenantId } });
+      if (!existing) {
+        throw new NotFoundException('Intervention introuvable');
+      }
+      await tx.workOrder.delete({ where: { id: existing.id } });
+      await this.syncVehicleStatus(tx, tenantId, existing.vehicleId);
+      return { deleted: true };
     });
   }
 
   async exportWorkOrdersCsv(tenantId: string): Promise<string> {
     const orders = await this.prisma.workOrder.findMany({
       where: { tenantId },
-      include: {
-        vehicle: {
-          select: { plateNumber: true, make: true, model: true },
-        },
-      },
+      include: { vehicle: { select: { plateNumber: true, make: true, model: true } } },
       orderBy: { createdAt: 'desc' },
     });
 
-    const headers = ['ID', 'Vehicule', 'Titre', 'Description', 'Statut', 'Cout_MAD', 'DateIntervention', 'DateCreation'];
+    const headers = ['Vehicule', 'Intervention', 'Description', 'Statut', 'Cout_MAD', 'Realisee_le', 'Creee_le'];
     const rows = orders.map((o) => [
-      o.id,
-      `"${o.vehicle?.plateNumber} (${o.vehicle?.make} ${o.vehicle?.model})"`,
-      `"${o.title.replace(/"/g, '""')}"`,
-      `"${(o.description || '').replace(/"/g, '""')}"`,
+      `${o.vehicle.plateNumber} (${o.vehicle.make} ${o.vehicle.model})`,
+      o.title,
+      o.description ?? '',
       o.status,
-      Number(o.cost),
+      Number(o.cost).toFixed(2),
       o.performedAt ? o.performedAt.toISOString() : '',
       o.createdAt.toISOString(),
     ]);
 
-    return [headers.join(','), ...rows.map((r) => r.join(','))].join('\n');
+    return toCsv([headers, ...rows]);
+  }
+
+  /** Opens work orders for any newly due schedule on one vehicle (used after odometer changes elsewhere). */
+  async checkVehicleDue(tenantId: string, vehicleId: string) {
+    const { workOrders, alerts } = await this.prisma.$transaction(async (tx) => {
+      const res = await this.openWorkOrdersForDueSchedules(tx, tenantId, vehicleId);
+      await this.syncVehicleStatus(tx, tenantId, vehicleId);
+      return res;
+    });
+    await this.dispatchAlerts(alerts);
+    return workOrders;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Background scan
+  // ---------------------------------------------------------------------------
+
+  /**
+   * Daily job: opens work orders for schedules that became due by date (or by
+   * mileage changed outside the mileage endpoint). Only schedules without an
+   * open work order are loaded.
+   */
+  async scanDueMaintenanceSchedules(): Promise<{ processed: number; workOrdersCreated: number }> {
+    const now = new Date();
+    const candidates = await this.prisma.maintenanceSchedule.findMany({
+      where: {
+        vehicle: { status: { not: VehicleStatus.INACTIVE } },
+        workOrders: { none: { status: { in: OPEN_STATUSES } } },
+        OR: [{ nextDueDate: { lte: now } }, { nextDueMileage: { not: null } }],
+      },
+      select: {
+        tenantId: true,
+        vehicleId: true,
+        nextDueMileage: true,
+        nextDueDate: true,
+        vehicle: { select: { currentMileage: true } },
+      },
+    });
+
+    const vehicles = new Map<string, string>();
+    for (const s of candidates) {
+      const due =
+        (s.nextDueDate !== null && s.nextDueDate <= now) ||
+        (s.nextDueMileage !== null && s.vehicle.currentMileage >= s.nextDueMileage);
+      if (due) vehicles.set(s.vehicleId, s.tenantId);
+    }
+
+    let created = 0;
+    for (const [vehicleId, tenantId] of vehicles) {
+      const { workOrders, alerts } = await this.prisma.$transaction(async (tx) => {
+        const res = await this.openWorkOrdersForDueSchedules(tx, tenantId, vehicleId);
+        await this.syncVehicleStatus(tx, tenantId, vehicleId);
+        return res;
+      });
+      created += workOrders.length;
+      await this.dispatchAlerts(alerts);
+    }
+
+    this.logger.log(`Maintenance scan: ${candidates.length} candidates, ${created} work orders created`);
+    return { processed: candidates.length, workOrdersCreated: created };
+  }
+
+  // ---------------------------------------------------------------------------
+  // Internals
+  // ---------------------------------------------------------------------------
+
+  private async findVehicleOrThrow(db: Tx | PrismaService, tenantId: string, vehicleId: string) {
+    const vehicle = await db.vehicle.findFirst({ where: { id: vehicleId, tenantId } });
+    if (!vehicle) {
+      throw new NotFoundException('Véhicule introuvable');
+    }
+    return vehicle;
+  }
+
+  /** Creates one PENDING work order per overdue schedule that has no open one. */
+  private async openWorkOrdersForDueSchedules(tx: Tx, tenantId: string, vehicleId: string) {
+    const alerts: MaintenanceAlertPayload[] = [];
+    const workOrders: Prisma.WorkOrderGetPayload<object>[] = [];
+
+    const vehicle = await tx.vehicle.findUniqueOrThrow({ where: { id: vehicleId } });
+    if (vehicle.status === VehicleStatus.INACTIVE) {
+      return { workOrders, alerts };
+    }
+
+    const schedules = await tx.maintenanceSchedule.findMany({
+      where: { tenantId, vehicleId, workOrders: { none: { status: { in: OPEN_STATUSES } } } },
+    });
+
+    const now = new Date();
+    for (const schedule of schedules) {
+      const status = computeScheduleStatus(schedule, vehicle.currentMileage, now);
+      if (status.state !== 'OVERDUE') continue;
+
+      const byMileage = status.remainingKm !== null && status.remainingKm <= 0;
+      const workOrder = await tx.workOrder.create({
+        data: {
+          tenantId,
+          vehicleId,
+          scheduleId: schedule.id,
+          title: schedule.serviceName,
+          description: byMileage
+            ? `Échéance atteinte à ${vehicle.currentMileage} km (prévue à ${schedule.nextDueMileage} km).`
+            : `Échéance calendaire dépassée (prévue le ${schedule.nextDueDate?.toISOString().slice(0, 10)}).`,
+          status: WorkOrderStatus.PENDING,
+          cost: 0,
+        },
+      });
+      workOrders.push(workOrder);
+      alerts.push({
+        tenantId,
+        vehicleId,
+        plateNumber: vehicle.plateNumber,
+        serviceName: schedule.serviceName,
+        triggerReason: byMileage ? 'MILEAGE_EXCEEDED' : 'DATE_OVERDUE',
+        currentMileage: vehicle.currentMileage,
+        dueMileage: schedule.nextDueMileage,
+        dueDate: schedule.nextDueDate,
+        workOrderId: workOrder.id,
+      });
+    }
+
+    return { workOrders, alerts };
+  }
+
+  private syncVehicleStatus(tx: Tx, tenantId: string, vehicleId: string) {
+    return syncVehicleStatus(tx, tenantId, vehicleId);
+  }
+
+  private async dispatchAlerts(alerts: MaintenanceAlertPayload[]) {
+    for (const alert of alerts) {
+      try {
+        await this.notificationsService.sendMaintenanceAlert(alert);
+      } catch (error) {
+        this.logger.error(`Failed to send maintenance alert for ${alert.workOrderId}`, error as Error);
+      }
+    }
   }
 }

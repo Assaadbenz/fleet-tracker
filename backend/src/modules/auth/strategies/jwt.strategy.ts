@@ -12,6 +12,9 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
     if (!jwtSecret) {
       throw new Error('JWT_SECRET configuration is missing from environment variables');
     }
+    if (configService.get<string>('NODE_ENV') === 'production' && jwtSecret.length < 32) {
+      throw new Error('JWT_SECRET must be at least 32 characters in production (try: openssl rand -hex 32)');
+    }
 
     super({
       jwtFromRequest: ExtractJwt.fromAuthHeaderAsBearerToken(),

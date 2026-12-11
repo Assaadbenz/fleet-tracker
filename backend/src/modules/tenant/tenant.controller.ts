@@ -23,10 +23,7 @@ export class TenantController {
 
   @Patch('current')
   @Roles(UserRole.ADMIN)
-  async updateCurrentTenant(
-    @CurrentTenant() tenantId: string,
-    @Body() dto: UpdateTenantDto,
-  ) {
+  async updateCurrentTenant(@CurrentTenant() tenantId: string, @Body() dto: UpdateTenantDto) {
     return this.tenantService.updateTenant(tenantId, dto);
   }
 
@@ -39,10 +36,7 @@ export class TenantController {
   @Post('users')
   @Roles(UserRole.ADMIN)
   @HttpCode(HttpStatus.CREATED)
-  async createTenantUser(
-    @CurrentTenant() tenantId: string,
-    @Body() dto: CreateTenantUserDto,
-  ) {
+  async createTenantUser(@CurrentTenant() tenantId: string, @Body() dto: CreateTenantUserDto) {
     return this.tenantService.createTenantUser(tenantId, dto);
   }
 

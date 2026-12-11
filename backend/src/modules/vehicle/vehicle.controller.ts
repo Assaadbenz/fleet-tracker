@@ -7,6 +7,8 @@ import {
   HttpCode,
   HttpStatus,
   Param,
+  ParseEnumPipe,
+  ParseUUIDPipe,
   Patch,
   Post,
   Query,
@@ -14,9 +16,11 @@ import {
 } from '@nestjs/common';
 import { UserRole, VehicleStatus } from '@prisma/client';
 import { CurrentTenant } from '../../common/decorators/current-tenant.decorator';
+import { CurrentUser } from '../../common/decorators/current-user.decorator';
 import { Roles } from '../../common/decorators/roles.decorator';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
 import { RolesGuard } from '../../common/guards/roles.guard';
+import { AuthenticatedUser } from '../../common/interfaces/authenticated-user.interface';
 import { CreateVehicleDto } from './dto/create-vehicle.dto';
 import { UpdateVehicleDto } from './dto/update-vehicle.dto';
 import { VehicleService } from './vehicle.service';
@@ -29,44 +33,42 @@ export class VehicleController {
   @Post()
   @Roles(UserRole.ADMIN, UserRole.MANAGER)
   @HttpCode(HttpStatus.CREATED)
-  async createVehicle(
+  createVehicle(
     @CurrentTenant() tenantId: string,
+    @CurrentUser() user: AuthenticatedUser,
     @Body() dto: CreateVehicleDto,
   ) {
-    return this.vehicleService.createVehicle(tenantId, dto);
+    return this.vehicleService.createVehicle(tenantId, user.userId, dto);
   }
 
   @Get()
   @Roles(UserRole.ADMIN, UserRole.MANAGER, UserRole.DRIVER)
-  async listVehicles(
+  listVehicles(
     @CurrentTenant() tenantId: string,
-    @Query('status') status?: VehicleStatus,
+    @Query('status', new ParseEnumPipe(VehicleStatus, { optional: true })) status?: VehicleStatus,
   ) {
     return this.vehicleService.listVehicles(tenantId, status);
   }
 
   @Get('export/csv')
   @Roles(UserRole.ADMIN, UserRole.MANAGER)
-  @Header('Content-Type', 'text/csv')
-  @Header('Content-Disposition', 'attachment; filename="fleet-vehicles.csv"')
-  async exportCsv(@CurrentTenant() tenantId: string) {
+  @Header('Content-Type', 'text/csv; charset=utf-8')
+  @Header('Content-Disposition', 'attachment; filename="vehicules.csv"')
+  exportCsv(@CurrentTenant() tenantId: string) {
     return this.vehicleService.exportVehiclesCsv(tenantId);
   }
 
   @Get(':id')
   @Roles(UserRole.ADMIN, UserRole.MANAGER, UserRole.DRIVER)
-  async getVehicle(
-    @CurrentTenant() tenantId: string,
-    @Param('id') vehicleId: string,
-  ) {
+  getVehicle(@CurrentTenant() tenantId: string, @Param('id', ParseUUIDPipe) vehicleId: string) {
     return this.vehicleService.getVehicleById(tenantId, vehicleId);
   }
 
   @Patch(':id')
   @Roles(UserRole.ADMIN, UserRole.MANAGER)
-  async updateVehicle(
+  updateVehicle(
     @CurrentTenant() tenantId: string,
-    @Param('id') vehicleId: string,
+    @Param('id', ParseUUIDPipe) vehicleId: string,
     @Body() dto: UpdateVehicleDto,
   ) {
     return this.vehicleService.updateVehicle(tenantId, vehicleId, dto);
@@ -74,10 +76,7 @@ export class VehicleController {
 
   @Delete(':id')
   @Roles(UserRole.ADMIN)
-  async deleteVehicle(
-    @CurrentTenant() tenantId: string,
-    @Param('id') vehicleId: string,
-  ) {
+  deleteVehicle(@CurrentTenant() tenantId: string, @Param('id', ParseUUIDPipe) vehicleId: string) {
     return this.vehicleService.deleteVehicle(tenantId, vehicleId);
   }
 }

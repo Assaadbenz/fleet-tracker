@@ -12,35 +12,19 @@ export class HealthController {
   @Public()
   @HttpCode(HttpStatus.OK)
   async check() {
-    const memory = process.memoryUsage();
-    let databaseStatus = 'UP';
-    let databaseLatencyMs = 0;
-
-    const dbStart = Date.now();
+    const started = Date.now();
+    let database: 'UP' | 'DOWN' = 'UP';
     try {
       await this.prisma.$queryRaw`SELECT 1`;
-      databaseLatencyMs = Date.now() - dbStart;
     } catch {
-      databaseStatus = 'DOWN';
+      database = 'DOWN';
     }
-
-    const uptimeSeconds = Math.floor((Date.now() - this.startupTime) / 1000);
-
+    // Public endpoint: report status only, no runtime details.
     return {
-      status: databaseStatus === 'UP' ? 'healthy' : 'degraded',
-      service: 'fleet-tracker-api',
-      timestamp: new Date().toISOString(),
-      uptime: `${uptimeSeconds}s`,
-      database: {
-        status: databaseStatus,
-        latencyMs: databaseLatencyMs,
-      },
-      system: {
-        nodeVersion: process.version,
-        heapUsedMb: Math.round((memory.heapUsed / 1024 / 1024) * 100) / 100,
-        heapTotalMb: Math.round((memory.heapTotal / 1024 / 1024) * 100) / 100,
-        rssMb: Math.round((memory.rss / 1024 / 1024) * 100) / 100,
-      },
+      status: database === 'UP' ? 'healthy' : 'degraded',
+      database,
+      latencyMs: Date.now() - started,
+      uptimeSeconds: Math.floor((Date.now() - this.startupTime) / 1000),
     };
   }
 }

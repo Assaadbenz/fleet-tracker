@@ -1,66 +1,67 @@
-import {
-  ArgumentsHost,
-  Catch,
-  ExceptionFilter,
-  HttpException,
-  HttpStatus,
-  Logger,
-} from '@nestjs/common';
+import { ArgumentsHost, Catch, ExceptionFilter, HttpException, HttpStatus, Logger } from '@nestjs/common';
+import { Prisma } from '@prisma/client';
 import { Request, Response } from 'express';
 
+/**
+ * Turns every error into the same JSON shape:
+ * { statusCode, error, message, path, timestamp }.
+ * Known Prisma errors become 4xx; unexpected errors never leak internals.
+ */
 @Catch()
 export class GlobalHttpExceptionFilter implements ExceptionFilter {
-  private readonly logger = new Logger('HTTP_EXCEPTION');
+  private readonly logger = new Logger('HTTP');
 
   catch(exception: unknown, host: ArgumentsHost) {
     const ctx = host.switchToHttp();
     const response = ctx.getResponse<Response>();
     const request = ctx.getRequest<Request>();
 
-    const status =
-      exception instanceof HttpException
-        ? exception.getStatus()
-        : HttpStatus.INTERNAL_SERVER_ERROR;
+    let status = HttpStatus.INTERNAL_SERVER_ERROR;
+    let error = 'Internal Server Error';
+    let message: string | string[] = 'Une erreur inattendue est survenue. Réessayez dans un instant.';
 
-    const exceptionResponse =
-      exception instanceof HttpException ? exception.getResponse() : null;
-
-    let message: string | string[] = 'Internal server error';
-    let errorType = 'InternalServerError';
-
-    if (typeof exceptionResponse === 'object' && exceptionResponse !== null) {
-      const respObj = exceptionResponse as Record<string, any>;
-      message = respObj.message || message;
-      errorType = respObj.error || errorType;
-    } else if (typeof exceptionResponse === 'string') {
-      message = exceptionResponse;
-    } else if (exception instanceof Error) {
-      message = exception.message;
+    if (exception instanceof HttpException) {
+      status = exception.getStatus();
+      const body = exception.getResponse();
+      if (typeof body === 'string') {
+        message = body;
+        error = exception.name;
+      } else if (body && typeof body === 'object') {
+        const obj = body as Record<string, unknown>;
+        message = (obj.message as string | string[]) ?? exception.message;
+        error = (obj.error as string) ?? exception.name;
+      }
+    } else if (exception instanceof Prisma.PrismaClientKnownRequestError) {
+      if (exception.code === 'P2002') {
+        status = HttpStatus.CONFLICT;
+        error = 'Conflict';
+        message = 'Cet enregistrement existe déjà';
+      } else if (exception.code === 'P2025') {
+        status = HttpStatus.NOT_FOUND;
+        error = 'Not Found';
+        message = 'Enregistrement introuvable';
+      } else if (exception.code === 'P2003') {
+        status = HttpStatus.CONFLICT;
+        error = 'Conflict';
+        message = 'Cet enregistrement est lié à d’autres données';
+      }
     }
 
-    const tenantId = (request as any).user?.tenantId || (request.headers['x-tenant-id'] as string) || null;
-
-    const errorPayload = {
-      statusCode: status,
-      error: errorType,
-      message,
-      path: request.url,
-      method: request.method,
-      tenantId,
-      timestamp: new Date().toISOString(),
-    };
-
-    if (status >= HttpStatus.INTERNAL_SERVER_ERROR) {
+    if (status >= 500) {
       this.logger.error(
-        `[${request.method}] ${request.url} - Status ${status} - Tenant: ${tenantId}`,
+        `${request.method} ${request.url} → ${status}`,
         exception instanceof Error ? exception.stack : String(exception),
       );
-    } else {
-      this.logger.warn(
-        `[${request.method}] ${request.url} - Status ${status} - ${JSON.stringify(message)}`,
-      );
+    } else if (status !== 401 && status !== 404) {
+      this.logger.warn(`${request.method} ${request.url} → ${status} ${JSON.stringify(message)}`);
     }
 
-    response.status(status).json(errorPayload);
+    response.status(status).json({
+      statusCode: status,
+      error,
+      message,
+      path: request.url,
+      timestamp: new Date().toISOString(),
+    });
   }
 }

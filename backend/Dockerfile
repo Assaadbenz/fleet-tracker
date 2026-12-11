@@ -22,4 +22,5 @@ COPY --from=builder --chown=nestjs:nodejs /app/package.json ./package.json
 
 USER nestjs
 EXPOSE 4000
-CMD ["node", "dist/main"]
+# Apply pending database migrations, then start the API.
+CMD ["sh", "-c", "npx prisma migrate deploy && node dist/main"]

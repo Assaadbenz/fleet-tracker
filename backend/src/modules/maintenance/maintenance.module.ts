@@ -1,11 +1,7 @@
 import { BullModule, InjectQueue } from '@nestjs/bullmq';
 import { Module, OnModuleInit, Logger } from '@nestjs/common';
 import { Queue } from 'bullmq';
-import {
-  CRON_DAILY_MIDNIGHT,
-  DAILY_MAINTENANCE_JOB,
-  MAINTENANCE_QUEUE,
-} from './constants/maintenance.constants';
+import { CRON_DAILY_MIDNIGHT, DAILY_MAINTENANCE_JOB, MAINTENANCE_QUEUE } from './constants/maintenance.constants';
 import { MaintenanceController } from './maintenance.controller';
 import { MaintenanceProcessor } from './maintenance.processor';
 import { MaintenanceService } from './maintenance.service';
@@ -35,6 +31,12 @@ export class MaintenanceModule implements OnModuleInit {
           name: DAILY_MAINTENANCE_JOB,
           data: { scheduled: true },
         },
+      );
+      // Also run once at startup, so nothing is missed if the server was down at midnight.
+      await this.maintenanceQueue.add(
+        DAILY_MAINTENANCE_JOB,
+        { startup: true },
+        { jobId: `startup-scan-${new Date().toISOString().slice(0, 13)}`, removeOnComplete: true, removeOnFail: 50 },
       );
       this.logger.log(
         `Registered BullMQ repeatable job "${DAILY_MAINTENANCE_JOB}" with cron pattern "${CRON_DAILY_MIDNIGHT}"`,

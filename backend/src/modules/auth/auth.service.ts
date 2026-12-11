@@ -1,4 +1,4 @@
-import { ConflictException, Injectable, UnauthorizedException } from '@nestjs/common';
+import { ForbiddenException, Injectable, UnauthorizedException } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
 import { UserRole } from '@prisma/client';
 import * as bcrypt from 'bcryptjs';
@@ -10,42 +10,53 @@ import { JwtPayload } from '../../common/interfaces/jwt-payload.interface';
 
 @Injectable()
 export class AuthService {
+  // bcrypt hash of a random string, used to equalise login timing.
+  private static readonly DUMMY_HASH = '$2a$12$dDZWsf2Ap5087a2yFyIqtOqamKMUow5hIh7szSTxXHKs2E0HmS.qi';
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly jwtService: JwtService,
   ) {}
 
+  /**
+   * This app has a single owner. The first account created becomes the owner;
+   * after that, registration is closed.
+   */
+  async getSetupStatus(): Promise<{ needsSetup: boolean }> {
+    const users = await this.prisma.user.count();
+    return { needsSetup: users === 0 };
+  }
+
   async register(dto: RegisterDto): Promise<AuthResponseDto> {
-    const existingUser = await this.prisma.user.findUnique({
-      where: { email: dto.email },
-    });
-
-    if (existingUser) {
-      throw new ConflictException('An account with this email address already exists');
-    }
-
     const salt = await bcrypt.genSalt(12);
     const passwordHash = await bcrypt.hash(dto.password, salt);
 
-    // Atomically create Tenant and Initial ADMIN user
-    const { tenant, user } = await this.prisma.$transaction(async (tx) => {
-      const createdTenant = await tx.tenant.create({
-        data: {
-          name: dto.companyName,
-        },
-      });
+    // Check-and-create in a serializable transaction so two concurrent
+    // first-run requests cannot both create an owner.
+    const { tenant, user } = await this.prisma.$transaction(
+      async (tx) => {
+        const existingUsers = await tx.user.count();
+        if (existingUsers > 0) {
+          throw new ForbiddenException('Registration is closed: an owner account already exists');
+        }
 
-      const createdUser = await tx.user.create({
-        data: {
-          email: dto.email,
-          passwordHash,
-          role: UserRole.ADMIN,
-          tenantId: createdTenant.id,
-        },
-      });
+        const createdTenant = await tx.tenant.create({
+          data: { name: dto.companyName },
+        });
 
-      return { tenant: createdTenant, user: createdUser };
-    });
+        const createdUser = await tx.user.create({
+          data: {
+            email: dto.email,
+            passwordHash,
+            role: UserRole.ADMIN,
+            tenantId: createdTenant.id,
+          },
+        });
+
+        return { tenant: createdTenant, user: createdUser };
+      },
+      { isolationLevel: 'Serializable' },
+    );
 
     const accessToken = await this.generateToken(user.id, user.email, tenant.id, user.role);
 
@@ -72,21 +83,15 @@ export class AuthService {
       },
     });
 
-    if (!user) {
+    // Always run a bcrypt comparison so response time does not reveal
+    // whether the email exists.
+    const isPasswordValid = await bcrypt.compare(dto.password, user?.passwordHash ?? AuthService.DUMMY_HASH);
+
+    if (!user || !isPasswordValid) {
       throw new UnauthorizedException('Invalid email or password');
     }
 
-    const isPasswordValid = await bcrypt.compare(dto.password, user.passwordHash);
-    if (!isPasswordValid) {
-      throw new UnauthorizedException('Invalid email or password');
-    }
-
-    const accessToken = await this.generateToken(
-      user.id,
-      user.email,
-      user.tenantId,
-      user.role,
-    );
+    const accessToken = await this.generateToken(user.id, user.email, user.tenantId, user.role);
 
     return {
       accessToken,
@@ -128,12 +133,7 @@ export class AuthService {
     };
   }
 
-  private async generateToken(
-    userId: string,
-    email: string,
-    tenantId: string,
-    role: UserRole,
-  ): Promise<string> {
+  private async generateToken(userId: string, email: string, tenantId: string, role: UserRole): Promise<string> {
     const payload: JwtPayload = {
       sub: userId,
       email,

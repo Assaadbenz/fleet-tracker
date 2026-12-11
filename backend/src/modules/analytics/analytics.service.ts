@@ -1,131 +1,128 @@
 import { Injectable } from '@nestjs/common';
-import { VehicleStatus, WorkOrderStatus } from '@prisma/client';
+import { Prisma, VehicleStatus, WorkOrderStatus } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
+
+const round2 = (n: number) => Math.round(n * 100) / 100;
+
+interface MonthRow {
+  month: Date;
+  amount: Prisma.Decimal | number | null;
+}
 
 @Injectable()
 export class AnalyticsService {
   constructor(private readonly prisma: PrismaService) {}
 
+  /** Fleet KPIs. Every figure is computed by the database, not in memory. */
   async getOverview(tenantId: string) {
-    const [vehicles, workOrders, fuelLogs] = await Promise.all([
-      this.prisma.vehicle.findMany({
+    const [statusGroups, woGroups, maintenanceSum, fuelSum, mileageRange] = await Promise.all([
+      this.prisma.vehicle.groupBy({
+        by: ['status'],
         where: { tenantId },
-        include: {
-          maintenanceSchedules: true,
-        },
+        _count: { _all: true },
+        _sum: { currentMileage: true },
       }),
-      this.prisma.workOrder.findMany({
+      this.prisma.workOrder.groupBy({ by: ['status'], where: { tenantId }, _count: { _all: true } }),
+      this.prisma.workOrder.aggregate({ where: { tenantId }, _sum: { cost: true } }),
+      this.prisma.fuelLog.aggregate({ where: { tenantId }, _sum: { totalCost: true, liters: true } }),
+      // km driven while tracked = last reading - first reading, per vehicle.
+      this.prisma.mileageLog.groupBy({
+        by: ['vehicleId'],
         where: { tenantId },
-      }),
-      this.prisma.fuelLog.findMany({
-        where: { tenantId },
+        _min: { mileage: true },
+        _max: { mileage: true },
       }),
     ]);
 
-    const totalVehicles = vehicles.length;
-    const activeVehicles = vehicles.filter(
-      (v) => v.status === VehicleStatus.ACTIVE,
-    ).length;
-    const maintenanceVehicles = vehicles.filter(
-      (v) => v.status === VehicleStatus.MAINTENANCE,
-    ).length;
-    const inactiveVehicles = vehicles.filter(
-      (v) => v.status === VehicleStatus.INACTIVE,
-    ).length;
+    const count = (s: VehicleStatus) => statusGroups.find((g) => g.status === s)?._count._all ?? 0;
+    const total = statusGroups.reduce((s, g) => s + g._count._all, 0);
+    const totalOdometer = statusGroups.reduce((s, g) => s + (g._sum.currentMileage ?? 0), 0);
+    const woCount = (s: WorkOrderStatus) => woGroups.find((g) => g.status === s)?._count._all ?? 0;
 
-    const totalMileage = vehicles.reduce((sum, v) => sum + v.currentMileage, 0);
-    const avgMileage = totalVehicles > 0 ? Math.round(totalMileage / totalVehicles) : 0;
-
-    const totalMaintenanceCost = workOrders.reduce(
-      (sum, wo) => sum + Number(wo.cost),
-      0,
-    );
-    const totalFuelCost = fuelLogs.reduce(
-      (sum, fl) => sum + Number(fl.totalCost),
-      0,
-    );
-    const totalFuelLiters = fuelLogs.reduce(
-      (sum, fl) => sum + Number(fl.liters),
-      0,
-    );
-
-    const costPerKm =
-      totalMileage > 0
-        ? Math.round(((totalMaintenanceCost + totalFuelCost) / totalMileage) * 1000) / 1000
-        : 0;
-
-    const availabilityRate =
-      totalVehicles > 0
-        ? Math.round((activeVehicles / totalVehicles) * 1000) / 10
-        : 100;
+    const kmDriven = mileageRange.reduce((s, r) => s + ((r._max.mileage ?? 0) - (r._min.mileage ?? 0)), 0);
+    const maintenanceCost = Number(maintenanceSum._sum.cost ?? 0);
+    const fuelCost = Number(fuelSum._sum.totalCost ?? 0);
+    const operational = maintenanceCost + fuelCost;
+    const active = count(VehicleStatus.ACTIVE);
+    const inService = total - count(VehicleStatus.INACTIVE);
 
     return {
       fleet: {
-        total: totalVehicles,
-        active: activeVehicles,
-        maintenance: maintenanceVehicles,
-        inactive: inactiveVehicles,
-        availabilityRate: `${availabilityRate}%`,
-        totalMileageKm: totalMileage,
-        avgMileageKm: avgMileage,
+        total,
+        active,
+        maintenance: count(VehicleStatus.MAINTENANCE),
+        inactive: count(VehicleStatus.INACTIVE),
+        /** Share of non-retired vehicles that are on the road. */
+        availabilityRate: inService > 0 ? Math.round((active / inService) * 1000) / 10 : null,
+        totalOdometerKm: totalOdometer,
+        kmDriven,
       },
-      financials: {
-        totalMaintenanceCost: Math.round(totalMaintenanceCost * 100) / 100,
-        totalFuelCost: Math.round(totalFuelCost * 100) / 100,
-        totalOperationalCost:
-          Math.round((totalMaintenanceCost + totalFuelCost) * 100) / 100,
-        costPerKmMad: costPerKm,
+      costs: {
+        maintenance: round2(maintenanceCost),
+        fuel: round2(fuelCost),
+        total: round2(operational),
+        /** null until there is at least one km of tracked driving. */
+        perKm: kmDriven > 0 ? Math.round((operational / kmDriven) * 100) / 100 : null,
       },
-      fuel: {
-        totalLiters: Math.round(totalFuelLiters * 100) / 100,
-        totalCost: Math.round(totalFuelCost * 100) / 100,
-      },
+      fuel: { liters: round2(Number(fuelSum._sum.liters ?? 0)) },
       workOrders: {
-        total: workOrders.length,
-        completed: workOrders.filter((wo) => wo.status === WorkOrderStatus.COMPLETED).length,
-        inProgress: workOrders.filter((wo) => wo.status === WorkOrderStatus.IN_PROGRESS).length,
-        pending: workOrders.filter((wo) => wo.status === WorkOrderStatus.PENDING).length,
+        pending: woCount(WorkOrderStatus.PENDING),
+        inProgress: woCount(WorkOrderStatus.IN_PROGRESS),
+        completed: woCount(WorkOrderStatus.COMPLETED),
       },
     };
   }
 
-  async getCostBreakdown(tenantId: string) {
-    const workOrders = await this.prisma.workOrder.findMany({
-      where: { tenantId },
-      orderBy: { createdAt: 'asc' },
+  /** Monthly fuel and maintenance spend for the last `months` months (oldest first, gaps filled with 0). */
+  async getMonthlyCosts(tenantId: string, months = 12) {
+    // Months are bucketed in UTC, matching how timestamps are stored.
+    const now = new Date();
+    const start = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - (months - 1), 1));
+
+    const [fuelRows, maintenanceRows] = await Promise.all([
+      this.prisma.$queryRaw<MonthRow[]>`
+        SELECT date_trunc('month', recorded_at) AS month, SUM(total_cost) AS amount
+        FROM fuel_logs
+        WHERE tenant_id = ${tenantId} AND recorded_at >= ${start}
+        GROUP BY 1`,
+      this.prisma.$queryRaw<MonthRow[]>`
+        SELECT date_trunc('month', COALESCE(performed_at, created_at)) AS month, SUM(cost) AS amount
+        FROM work_orders
+        WHERE tenant_id = ${tenantId} AND COALESCE(performed_at, created_at) >= ${start}
+        GROUP BY 1`,
+    ]);
+
+    const key = (d: Date) => `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`;
+    const fuel = new Map(fuelRows.map((r) => [key(new Date(r.month)), Number(r.amount ?? 0)]));
+    const maintenance = new Map(maintenanceRows.map((r) => [key(new Date(r.month)), Number(r.amount ?? 0)]));
+
+    return Array.from({ length: months }, (_, i) => {
+      const d = new Date(Date.UTC(start.getUTCFullYear(), start.getUTCMonth() + i, 1));
+      const k = key(d);
+      return { month: k, fuel: round2(fuel.get(k) ?? 0), maintenance: round2(maintenance.get(k) ?? 0) };
     });
+  }
 
-    // Group costs by title keyword / category
-    const categories: Record<string, number> = {
-      Freinage: 0,
-      Vidange: 0,
-      Pneumatiques: 0,
-      Transmission: 0,
-      Autre: 0,
-    };
+  /** Total spend per vehicle (fuel + maintenance), highest first. */
+  async getCostsByVehicle(tenantId: string) {
+    const [vehicles, fuel, maintenance] = await Promise.all([
+      this.prisma.vehicle.findMany({
+        where: { tenantId },
+        select: { id: true, plateNumber: true, make: true, model: true },
+      }),
+      this.prisma.fuelLog.groupBy({ by: ['vehicleId'], where: { tenantId }, _sum: { totalCost: true } }),
+      this.prisma.workOrder.groupBy({ by: ['vehicleId'], where: { tenantId }, _sum: { cost: true } }),
+    ]);
 
-    for (const wo of workOrders) {
-      const titleLower = wo.title.toLowerCase();
-      const cost = Number(wo.cost);
+    const fuelBy = new Map(fuel.map((f) => [f.vehicleId, Number(f._sum.totalCost ?? 0)]));
+    const maintBy = new Map(maintenance.map((m) => [m.vehicleId, Number(m._sum.cost ?? 0)]));
 
-      if (titleLower.includes('frein')) {
-        categories.Freinage += cost;
-      } else if (titleLower.includes('vidange') || titleLower.includes('filtre')) {
-        categories.Vidange += cost;
-      } else if (titleLower.includes('pneu') || titleLower.includes('roue')) {
-        categories.Pneumatiques += cost;
-      } else if (titleLower.includes('transmission') || titleLower.includes('boite')) {
-        categories.Transmission += cost;
-      } else {
-        categories.Autre += cost;
-      }
-    }
-
-    return {
-      categories: Object.entries(categories).map(([label, amount]) => ({
-        label,
-        amount: Math.round(amount * 100) / 100,
-      })),
-    };
+    return vehicles
+      .map((v) => {
+        const f = fuelBy.get(v.id) ?? 0;
+        const m = maintBy.get(v.id) ?? 0;
+        return { vehicle: v, fuel: round2(f), maintenance: round2(m), total: round2(f + m) };
+      })
+      .sort((a, b) => b.total - a.total);
   }
 }

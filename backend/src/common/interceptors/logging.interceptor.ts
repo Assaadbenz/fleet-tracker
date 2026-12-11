@@ -1,10 +1,4 @@
-import {
-  CallHandler,
-  ExecutionContext,
-  Injectable,
-  Logger,
-  NestInterceptor,
-} from '@nestjs/common';
+import { CallHandler, ExecutionContext, Injectable, Logger, NestInterceptor } from '@nestjs/common';
 import { Observable } from 'rxjs';
 import { tap } from 'rxjs/operators';
 import { Request, Response } from 'express';
@@ -29,9 +23,7 @@ export class LoggingInterceptor implements NestInterceptor {
         const duration = Date.now() - startTime;
         const statusCode = res.statusCode;
 
-        this.logger.log(
-          `[${method}] ${url} -> ${statusCode} (${duration}ms) | Tenant: ${tenantId} | User: ${userId}`,
-        );
+        this.logger.log(`[${method}] ${url} -> ${statusCode} (${duration}ms) | Tenant: ${tenantId} | User: ${userId}`);
       }),
     );
   }

@@ -1,5 +1,5 @@
-import { Type } from 'class-transformer';
-import { IsDate, IsInt, IsNotEmpty, IsOptional, IsString, IsUUID, Min } from 'class-validator';
+import { Transform, Type } from 'class-transformer';
+import { IsDate, IsInt, IsNotEmpty, IsOptional, IsString, IsUUID, MaxLength, Min } from 'class-validator';
 
 export class CreateMaintenanceScheduleDto {
   @IsUUID('4', { message: 'vehicleId must be a valid UUID v4' })
@@ -7,6 +7,8 @@ export class CreateMaintenanceScheduleDto {
   vehicleId!: string;
 
   @IsString()
+  @Transform(({ value }: { value: string }) => value?.trim())
+  @MaxLength(120)
   @IsNotEmpty({ message: 'serviceName is required (e.g., Oil Change, Brake Inspection)' })
   serviceName!: string;
 
