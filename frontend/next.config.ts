@@ -1,7 +1,9 @@
-import type { NextConfig } from "next";
+import type { NextConfig } from 'next';
 
 const nextConfig: NextConfig = {
-  /* config options here */
+  // Self-contained server bundle for a small production image.
+  output: 'standalone',
+  poweredByHeader: false,
 };
 
 export default nextConfig;

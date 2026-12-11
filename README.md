@@ -1,165 +1,136 @@
-# 🚛 Fleet & Predictive Maintenance Tracker (Multi-Tenant SaaS)
+# Ma flotte
 
-Une plateforme SaaS B2B complète et prête pour la production dédiée à la gestion de flotte de poids lourds, au suivi télémétrique en temps réel, à la consommation de carburant et à la maintenance prédictive automatisée.
+Suivi de flotte pour un seul responsable : véhicules, entretiens, bons d'intervention, pleins de carburant, chauffeurs et coûts. Interface en français, montants en dirhams, plaques au format marocain.
 
-![Plateforme de Gestion de Flotte](https://img.shields.io/badge/Next.js-16_App_Router-black?style=for-the-badge&logo=next.js)
-![NestJS](https://img.shields.io/badge/NestJS-10-E0234E?style=for-the-badge&logo=nestjs)
-![PostgreSQL](https://img.shields.io/badge/PostgreSQL-16-336791?style=for-the-badge&logo=postgresql)
-![Redis & BullMQ](https://img.shields.io/badge/Redis_7-BullMQ-DC382D?style=for-the-badge&logo=redis)
-![Prisma](https://img.shields.io/badge/Prisma-ORM-2D3748?style=for-the-badge&logo=prisma)
-![TailwindCSS](https://img.shields.io/badge/Tailwind_CSS-38B2AC?style=for-the-badge&logo=tailwind-css)
-![Docker](https://img.shields.io/badge/Docker-Multi--Stage-2496ED?style=for-the-badge&logo=docker)
-![CI/CD](https://img.shields.io/badge/GitHub_Actions-CI%2FCD-2088FF?style=for-the-badge&logo=githubactions)
+- **Frontend** : Next.js 16 (App Router, Server Actions), React 19, Tailwind CSS 4
+- **API** : NestJS 10, Prisma 5, PostgreSQL 16, BullMQ sur Redis 7
 
----
+## Ce que fait l'application
 
-## 🌟 Fonctionnalités Clés
+- **Véhicules** : fiche par camion avec relevés kilométriques, consommation (L/100 km, méthode du plein complet), coût d'entretien cumulé et chauffeurs affectés.
+- **Entretiens planifiés** : un intervalle en km, en mois, ou les deux. Une échéance est « bientôt » à 1 000 km ou 14 jours près, « en retard » au-delà.
+- **Bons d'intervention** : créés automatiquement quand un entretien arrive à échéance (au relevé kilométrique, au plein, ou par le scan horaire), ou à la main. Tant qu'un bon est ouvert, le véhicule passe « À l'atelier ». Terminer le bon relance l'entretien planifié à partir du kilométrage et de la date du jour.
+- **Carburant** : historique des pleins et consommation par véhicule et pour la flotte.
+- **Chauffeurs** : liste simple avec alerte quand le permis expire dans les 30 jours.
+- **Tableau de bord** : ce qu'il y a à faire, les dépenses du mois et un graphique sur 12 mois (avec vue tableau).
+- **Exports CSV** des véhicules et des bons d'intervention (compatibles Excel).
 
-1. **Isolation Multi-Locataires Stricte (`tenant_id`)**
-   - Schéma relationnel PostgreSQL avec contraintes d'unicité composites (`[tenantId, vin]`, `[tenantId, plateNumber]`).
-   - Injection sécurisée du contexte locataire via JWT cryptographique signé HMAC-SHA256 (`JwtAuthGuard`, `@CurrentTenant()`).
+## Premier lancement
 
-2. **Moteur de Maintenance Prédictive & BullMQ**
-   - **Détection par relevé compteur** : Transaction atomique comparant le kilométrage actuel au seuil `nextDueMileage`. Bascule automatique du statut en `MAINTENANCE` et génération d'un bon d'intervention (`WorkOrder`).
-   - **Détection par scan temporel** : Planificateur de tâches BullMQ scannant les échéances calendaires dépassées.
-   - **Clôture de travaux** : La finalisation d'un bon d'intervention avance l'intervalle kilométrique et rétablit le camion en statut `ACTIF`.
+Le premier compte créé devient le propriétaire, puis l'inscription se ferme. Ouvrez l'application : sans compte, elle vous envoie sur `/setup` pour le créer.
 
-3. **Suivi Télémétrique & Ravitaillement Carburant**
-   - Enregistrement des pleins de carburant (volume en litres, montant en MAD, compteur odométrique, station Afriquia/Total/Shell/Winxo).
-   - Calcul automatisé de la consommation moyenne en **L / 100 km** et du coût de revient global en **MAD / km**.
-   - Synchronisation automatique des odomètres de flotte à chaque plein.
+## Démarrer avec Docker
 
-4. **Fiche d'Inspection Sécurité Avant-Départ (Driver Pre-Trip Checklist)**
-   - Formulaire de vérification réglementaire avant le départ des camions : freinage pneumatique, usure et serrage des roues, éclairage et feux de gabarit, niveaux de fluides (AdBlue, huile moteur), trousse d'urgence.
-   - Détection des défaillances critiques et immobilisation préventive en cas de non-conformité.
-
-5. **Format d'Immatriculation Marocain**
-   - Validation stricte par Regex : `^\d{1,5}-[A-Z\u0600-\u06FF]-\d{1,2}$` (ex. `99999-A-20`, `10482-A-26`).
-
-6. **Moteur d'Exportation & Rapports (CSV / JSON)**
-   - Export en 1 clic des listes de véhicules, des bons d'intervention, des rapports télémétriques et de l'annuaire chauffeurs.
-
-7. **Observabilité & Health Checks**
-   - Route de sonde d'état `/api/v1/health` vérifiant la connectivité PostgreSQL, la mémoire Node.js et l'uptime.
-   - Intercepteur de journalisation des requêtes HTTP avec mesure de latence en millisecondes et suivi locataire.
-   - Filtre d'exception global conforme RFC 7807.
-
-8. **Contrôle d'Accès Basé sur les Rôles (RBAC)**
-   - 👑 **ADMIN (Directeur de Flotte)** : Droits complets (flotte, maintenance, conducteurs, exports).
-   - 🚛 **DRIVER (Chauffeur)** : Accès dédié au relevé kilométrique, ravitaillement carburant et fiches d'inspection.
-
----
-
-## 🏗️ Architecture du Projet
-
-```text
-├── ci/workflows/ci.yml            # Pipeline CI/CD automatisée (build & tests)
-├── backend/                       # API REST NestJS (TypeScript Strict)
-│   ├── Dockerfile                 # Conteneurisation multi-stage de production
-│   ├── prisma/
-│   │   ├── schema.prisma          # Schéma multi-tenant Prisma (Vehicles, Fuel, WorkOrders...)
-│   │   └── seed.ts                # Jeu de données d'amorce
-│   ├── src/
-│   │   ├── app.module.ts          # Module racine & configuration BullMQ
-│   │   ├── common/                # Filtres d'exceptions, Intercepteurs de logs, Guards JWT
-│   │   ├── modules/
-│   │   │   ├── auth/              # JWT, Stratégies Passport, RBAC
-│   │   │   ├── health/            # Sonde de santé et métriques système
-│   │   │   ├── vehicle/           # CRUD Flotte, validation matricules marocains & export CSV
-│   │   │   ├── maintenance/       # Moteur BullMQ, révisions kilométriques & WorkOrders
-│   │   │   ├── fuel/              # Ravitaillement carburant & télémétrie L/100km
-│   │   │   ├── analytics/         # Moteur de calcul des KPI et ventilation des coûts
-│   │   │   └── tenant/            # Scoping locataires
-│   │   └── main.ts
-│   └── package.json
-│
-├── frontend/                      # Interface Web Next.js 16 (App Router + Tailwind)
-│   ├── Dockerfile                 # Conteneurisation Next.js multi-stage
-│   ├── src/
-│   │   ├── app/                   # Server Actions & Pages
-│   │   ├── components/
-│   │   │   ├── dashboard/         # Shell de navigation 4 onglets
-│   │   │   ├── vehicles/          # Tableau de flotte, Relevé km, Plein carburant
-│   │   │   ├── fuel/              # Modal d'enregistrement carburant
-│   │   │   ├── inspections/       # Fiche de contrôle sécurité avant-départ
-│   │   │   ├── work-orders/       # Bons de travaux & export CSV
-│   │   │   ├── analytics/         # Graphiques interactifs de coûts & carburant
-│   │   │   └── drivers/           # Annuaire des conducteurs & statut opérationnel
-│   │   └── types/                 # Typages TypeScript stricts
-│   └── package.json
-│
-├── docker-compose.yml             # PostgreSQL 16 + Redis 7 + Backend + Frontend
-└── .env.example                   # Configuration d'environnement unifiée
-```
-
----
-
-## 🚀 Démarrage Rapide
-
-### 1. Prérequis
-- [Node.js](https://nodejs.org/) v18+ ou v20+
-- [Docker](https://www.docker.com/) & Docker Compose
-- [Git](https://git-scm.com/)
-
-### 2. Cloner le Dépôt
 ```bash
-git clone https://github.com/Assaadbenz/fleet-tracker.git
-cd fleet-tracker
+cp .env.example .env
 ```
 
-### 3. Lancer l'Infrastructure (Base de Données & Redis)
+Dans `.env`, remplacez `JWT_SECRET` par une vraie valeur (au moins 32 caractères) et changez les mots de passe :
+
 ```bash
-docker compose up -d postgres redis
+openssl rand -hex 32
 ```
 
-*Pour lancer la pile complète conteneurisée (y compris backend et frontend) :*
 ```bash
 docker compose --profile full up -d --build
 ```
 
-### 4. Démarrer le Backend NestJS
+L'application est sur `http://localhost:3000`. Les migrations de base de données s'appliquent au démarrage de l'API.
+
+Si vous ouvrez l'application depuis un autre appareil en HTTP simple (par exemple `http://192.168.1.20:3000`), ajoutez `COOKIE_SECURE=false` dans `.env`, sinon le navigateur refuse le cookie de session. Derrière HTTPS, laissez-le vide.
+
+## Développement local
+
+Base de données et Redis :
+
+```bash
+docker compose up -d postgres redis
+```
+
+API (port 4000) :
+
 ```bash
 cd backend
-cp ../.env.example .env
+cp .env.example .env
 npm install
-npx prisma generate
 npx prisma migrate dev
-npx ts-node prisma/seed.ts
 npm run start:dev
 ```
-L'API démarre sur `http://localhost:4000/api/v1`.
-Vérification de santé : `http://localhost:4000/api/v1/health`.
 
-### 5. Démarrer le Frontend Next.js
-Dans un nouveau terminal :
+Données d'essai, facultatif. Le script refuse de tourner en production ou si un compte existe déjà. Il crée le compte `dev@fleet.local` / `dev-password-123` (modifiable via `SEED_EMAIL` et `SEED_PASSWORD`) avec quatre camions et quelques mois d'historique :
+
+```bash
+npm run prisma:seed
+```
+
+Frontend (port 3000), dans un autre terminal :
+
 ```bash
 cd frontend
-cp ../.env.example .env.local
 npm install
 npm run dev
 ```
-Accédez au tableau de bord sur **`http://localhost:3000`**.
 
----
+Le navigateur ne parle jamais directement à l'API : le serveur Next.js l'appelle avec le jeton stocké dans un cookie `httpOnly`. L'adresse de l'API se règle avec `API_URL` (par défaut `http://localhost:4000/api/v1`).
 
-## 🔑 Comptes de Démonstration
+## Variables d'environnement
 
-| Identifiant | Mot de passe | Rôle | Privilèges |
-| :--- | :--- | :--- | :--- |
-| `admin@apexlogistics.com` | `FleetAdmin2026!` | **ADMIN** | Direction de flotte, planification, exports, gestion d'équipe |
-| `driver@apexlogistics.com` | `FleetAdmin2026!` | **DRIVER** | Relevé kilométrique, contrôle départ, ravitaillement carburant |
+| Variable | Où | Rôle |
+| --- | --- | --- |
+| `DATABASE_URL` | API | Connexion PostgreSQL |
+| `REDIS_HOST`, `REDIS_PORT`, `REDIS_PASSWORD` | API | File BullMQ pour le scan des échéances |
+| `JWT_SECRET` | API | Obligatoire, 32 caractères minimum en production |
+| `JWT_EXPIRES_IN` | API | Durée de session, `7d` par défaut |
+| `CORS_ORIGIN` | API | Origines autorisées, séparées par des virgules |
+| `API_URL` | Frontend | Adresse de l'API côté serveur |
+| `COOKIE_SECURE` | Frontend | `false` uniquement pour un accès HTTP hors localhost |
 
----
-
-## 🧪 Tests & Qualité de Code
+## Tests
 
 ```bash
-# Lancer les tests unitaires et de validation des matricules
 cd backend
-npx jest --testMatch="**/*.spec.ts"
+npm run typecheck
+npm run test:unit
 ```
 
----
+Les tests de bout en bout tournent sur une base dédiée, dont le nom doit contenir `test` : elle est réinitialisée à chaque lancement.
 
-## 📄 Licence
-Ce projet est sous licence MIT.
+```bash
+DATABASE_URL=postgresql://fleet_admin:fleet_secret_password@localhost:5432/fleet_test npm run test:e2e
+```
+
+Frontend :
+
+```bash
+cd frontend
+npm run lint
+npx tsc --noEmit
+npm run build
+```
+
+La CI GitHub Actions (`.github/workflows/ci.yml`) lance tout cela à chaque push.
+
+## Structure
+
+```text
+backend/
+  prisma/              schéma, migrations, données d'essai
+  src/modules/
+    auth/              compte propriétaire, connexion, JWT
+    vehicle/           véhicules, statut, export CSV
+    maintenance/       relevés km, entretiens planifiés, bons, scan BullMQ
+    fuel/              pleins et consommation
+    driver/            chauffeurs
+    analytics/         synthèse, coûts mensuels et par véhicule
+  test/                tests de bout en bout
+frontend/
+  src/app/(auth)/      connexion et création du compte
+  src/app/(app)/       tableau de bord, véhicules, bons, carburant, chauffeurs
+  src/app/actions/     Server Actions
+  src/components/      plaque, formulaires, graphique, statuts
+  src/lib/             client API, session, formatage
+```
+
+## Licence
+
+MIT

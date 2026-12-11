@@ -9,14 +9,11 @@
     "lint": "eslint"
   },
   "dependencies": {
-    "@hookform/resolvers": "^5.9.1",
-    "clsx": "^2.1.1",
     "lucide-react": "^1.48.0",
     "next": "16.3.6",
     "react": "19.2.8",
     "react-dom": "19.2.8",
-    "react-hook-form": "^7.88.0",
-    "tailwind-merge": "^3.7.0",
+    "server-only": "^0.0.1",
     "zod": "^3.25.76"
   },
   "devDependencies": {

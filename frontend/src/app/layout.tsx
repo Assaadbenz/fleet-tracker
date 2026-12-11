@@ -1,34 +1,42 @@
-import type { Metadata } from 'next';
-import { Geist, Geist_Mono } from 'next/font/google';
+import type { Metadata, Viewport } from 'next';
+import { Barlow, Barlow_Condensed, Barlow_Semi_Condensed } from 'next/font/google';
 import './globals.css';
-import { AuthProvider } from '@/lib/auth-context';
 
-const geistSans = Geist({
-  variable: '--font-geist-sans',
+const barlow = Barlow({
+  variable: '--font-barlow',
   subsets: ['latin'],
+  weight: ['400', '500', '600'],
+  display: 'swap',
 });
 
-const geistMono = Geist_Mono({
-  variable: '--font-geist-mono',
+const barlowSemi = Barlow_Semi_Condensed({
+  variable: '--font-barlow-semi',
   subsets: ['latin'],
+  weight: ['500', '600', '700'],
+  display: 'swap',
+});
+
+const barlowCondensed = Barlow_Condensed({
+  variable: '--font-barlow-condensed',
+  subsets: ['latin'],
+  weight: ['600'],
+  display: 'swap',
 });
 
 export const metadata: Metadata = {
-  title: 'Suivi de Flotte & Maintenance Multi-Tenant | Apex Global Logistics',
-  description:
-    'Plateforme SaaS de gestion de flotte de camions, maintenance préventive et relevés kilométriques.',
+  title: { default: 'Ma flotte', template: '%s | Ma flotte' },
+  description: 'Suivi des camions, entretiens, carburant et chauffeurs.',
+  robots: { index: false, follow: false },
 };
 
-export default function RootLayout({
-  children,
-}: {
-  children: React.ReactNode;
-}) {
+export const viewport: Viewport = {
+  themeColor: '#f3f5f7',
+};
+
+export default function RootLayout({ children }: { children: React.ReactNode }) {
   return (
-    <html lang="fr" className={`${geistSans.variable} ${geistMono.variable} h-full antialiased`}>
-      <body className="min-h-full flex flex-col bg-[#090a0f] text-zinc-100">
-        <AuthProvider>{children}</AuthProvider>
-      </body>
+    <html lang="fr" className={`${barlow.variable} ${barlowSemi.variable} ${barlowCondensed.variable} h-full`}>
+      <body className="min-h-full antialiased">{children}</body>
     </html>
   );
 }

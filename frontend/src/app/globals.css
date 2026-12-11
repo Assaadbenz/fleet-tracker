@@ -1,26 +1,88 @@
 @import "tailwindcss";
 
-:root {
-  --background: #ffffff;
-  --foreground: #171717;
+/*
+ * Fleet tracker design tokens: "workshop daylight".
+ * Cool paper, slate ink, road-marking yellow for action and attention.
+ * Status colours are reserved for service state, never decoration.
+ */
+@theme {
+  --font-sans: var(--font-barlow), ui-sans-serif, system-ui, sans-serif;
+  --font-display: var(--font-barlow-semi), var(--font-barlow), ui-sans-serif, system-ui, sans-serif;
+  --font-plate: var(--font-barlow-condensed), var(--font-barlow), ui-sans-serif, sans-serif;
+
+  --color-paper: #f3f5f7;
+  --color-card: #ffffff;
+  --color-ink: #14202b;
+  --color-steel: #5b6b78;
+  --color-mute: #8593a0;
+  --color-line: #d5dce2;
+  --color-line-soft: #e6ebef;
+
+  --color-signal: #f2b705;
+  --color-signal-deep: #c99400;
+  --color-signal-wash: #fff6d6;
+
+  --color-over: #c8312b;
+  --color-over-wash: #fdecea;
+  --color-soon: #9a6b00;
+  --color-soon-wash: #fff4d1;
+  --color-good: #1f7a4d;
+  --color-good-wash: #e5f4ec;
+
+  /* chart series (validated: see components/cost-chart.tsx) */
+  --color-series-fuel: #257de0;
+  --color-series-maint: #00a888;
+
+  --radius-plate: 5px;
 }
 
-@theme inline {
-  --color-background: var(--background);
-  --color-foreground: var(--foreground);
-  --font-sans: var(--font-geist-sans);
-  --font-mono: var(--font-geist-mono);
-}
-
-@media (prefers-color-scheme: dark) {
-  :root {
-    --background: #0a0a0a;
-    --foreground: #ededed;
-  }
+html {
+  color-scheme: light;
+  -webkit-text-size-adjust: 100%;
 }
 
 body {
-  background: var(--background);
-  color: var(--foreground);
-  font-family: Arial, Helvetica, sans-serif;
+  background: var(--color-paper);
+  color: var(--color-ink);
+  font-family: var(--font-sans);
+  font-feature-settings: "tnum" 1, "lnum" 1;
+  line-height: 1.5;
+}
+
+/* Visible keyboard focus everywhere. */
+:focus-visible {
+  outline: 3px solid var(--color-ink);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+
+::selection {
+  background: var(--color-signal);
+  color: var(--color-ink);
+}
+
+dialog::backdrop {
+  background: rgb(20 32 43 / 0.45);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  dialog[open] {
+    animation: dialog-in 160ms ease-out;
+  }
+  @keyframes dialog-in {
+    from {
+      opacity: 0;
+      transform: translateY(8px);
+    }
+  }
+}
+
+/* Hide number spinners: they get in the way when typing odometer readings. */
+input[type="number"]::-webkit-inner-spin-button,
+input[type="number"]::-webkit-outer-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+input[type="number"] {
+  -moz-appearance: textfield;
 }
