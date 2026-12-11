@@ -21,21 +21,13 @@ Le premier compte créé devient le propriétaire, puis l'inscription se ferme. 
 
 ## Démarrer avec Docker
 
-```bash
-cp .env.example .env
-```
-
-Dans `.env`, remplacez `JWT_SECRET` par une vraie valeur (au moins 32 caractères) et changez les mots de passe :
+Une seule commande, Docker doit être installé :
 
 ```bash
-openssl rand -hex 32
+./start.sh
 ```
 
-```bash
-docker compose --profile full up -d --build
-```
-
-L'application est sur `http://localhost:3000`. Les migrations de base de données s'appliquent au démarrage de l'API.
+Au premier lancement, le script crée `.env` avec des mots de passe et un `JWT_SECRET` aléatoires, construit et démarre tout, puis ouvre `http://localhost:3000`. Les migrations de base de données s'appliquent au démarrage de l'API. Pour arrêter : `docker compose --profile full down`.
 
 Si vous ouvrez l'application depuis un autre appareil en HTTP simple (par exemple `http://192.168.1.20:3000`), ajoutez `COOKIE_SECURE=false` dans `.env`, sinon le navigateur refuse le cookie de session. Derrière HTTPS, laissez-le vide.
 
